@@ -65,6 +65,19 @@ export async function ensureCatalogTables() {
     \`updated_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX \`idx_catalog_kind\` (\`kind\`, \`active\`, \`sort\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // uploaded photo (gifts), kept in the database so it is served the same way everywhere
+  const cols: [string, string][] = [
+    ['image_data', 'MEDIUMBLOB NULL'],
+    ['image_mime', 'VARCHAR(30) NULL'],
+    ['image_ver', 'INT NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, ddl] of cols) {
+    const has = await queryRow<any>(
+      `SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'catalog_items' AND COLUMN_NAME = ?`,
+      [col]
+    );
+    if (!Number(has?.n)) await execute(`ALTER TABLE \`catalog_items\` ADD COLUMN \`${col}\` ${ddl}`);
+  }
   await execute(`CREATE TABLE IF NOT EXISTS \`catalog_orders\` (
     \`id\` INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     \`kind\` VARCHAR(10) NOT NULL,
@@ -99,6 +112,32 @@ export const asKind = (v: any): CatalogKind => {
 
 /* ------------------------------ shapes ------------------------------ */
 
+/** Every column except the photo bytes */
+const ITEM_COLS =
+  'id, kind, name, description, category, image_url, from_place, to_place, trip, price, active, sort, image_mime, image_ver, (image_data IS NOT NULL) AS has_image';
+
+const IMAGE_TYPES: Record<string, string> = { 'image/jpeg': 'jpeg', 'image/png': 'png', 'image/webp': 'webp' };
+const MAX_IMAGE = 2 * 1024 * 1024;
+
+/** data:image/...;base64,... → bytes (JPEG, PNG or WebP, up to 2 MB) */
+function readImage(v: any): { data: Buffer; mime: string } | null {
+  const s = String(v ?? '');
+  if (!s) return null;
+  const m = /^data:(image\/[a-z]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(s);
+  if (!m || !IMAGE_TYPES[m[1].toLowerCase()]) throw new CatalogError('Upload a JPG, PNG or WebP photo.');
+  const data = Buffer.from(m[2], 'base64');
+  if (!data.length) throw new CatalogError('The photo is empty. Try another one.');
+  if (data.length > MAX_IMAGE) throw new CatalogError('The photo is too large. Use one under 2 MB.');
+  return { data, mime: m[1].toLowerCase() };
+}
+
+/** The photo for GET /api/catalog/image/:id */
+export async function getItemImage(id: number) {
+  await ensureCatalogTables();
+  const r = await queryRow<any>('SELECT image_data, image_mime FROM catalog_items WHERE id = ? AND image_data IS NOT NULL', [id]);
+  return r ? { data: r.image_data as Buffer, mime: String(r.image_mime || 'image/jpeg') } : null;
+}
+
 export function publicItem(r: any) {
   return {
     id: Number(r.id),
@@ -106,7 +145,8 @@ export function publicItem(r: any) {
     name: r.name,
     description: r.description || '',
     category: r.category || '',
-    imageUrl: r.image_url || '',
+    // uploaded photo → served by GET /api/catalog/image/:id (v= busts the cache after a change)
+    imageUrl: Number(r.has_image) ? `/api/catalog/image/${r.id}?v=${Number(r.image_ver) || 0}` : r.image_url || '',
     from: r.from_place || '',
     to: r.to_place || '',
     trip: r.trip === 'return' ? 'return' : 'one_way',
@@ -147,7 +187,7 @@ export function publicOrder(o: any) {
 
 export async function listItems(kind: CatalogKind) {
   await ensureCatalogTables();
-  const rows = await query<any>('SELECT * FROM catalog_items WHERE kind = ? AND active = 1 ORDER BY sort ASC, id DESC', [kind]);
+  const rows = await query<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE kind = ? AND active = 1 ORDER BY sort ASC, id DESC`, [kind]);
   return rows.map(publicItem);
 }
 
@@ -174,6 +214,7 @@ function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; d
       city: str(d.city, 80),
       deliveryDate: str(d.deliveryDate, 10),
       message: str(d.message, 300),
+      senderName: str(d.senderName, 100),
     };
     if (details.recipientName.length < 2) throw new CatalogError('Enter the name of the person receiving the gift.');
     if (!PHONE.test(details.recipientPhone)) throw new CatalogError('Enter a valid phone number for the recipient.');
@@ -217,7 +258,7 @@ async function addEarning(conn: PoolConnection, username: string, type: string, 
 /** Pay from the wallet and save the order (price comes from the catalogue, never the client) */
 export async function placeOrder(username: string, kind: CatalogKind, input: any) {
   await ensureCatalogTables();
-  const item = await queryRow<any>('SELECT * FROM catalog_items WHERE id = ? AND kind = ? AND active = 1', [Math.floor(num(input?.itemId)), kind]);
+  const item = await queryRow<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE id = ? AND kind = ? AND active = 1`, [Math.floor(num(input?.itemId)), kind]);
   if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : 'That flight is no longer available.', 404);
   const { qty, details } = readDetails(kind, item, input || {});
   const unit = round2(Number(item.price) || 0);
@@ -262,7 +303,7 @@ export async function placeOrder(username: string, kind: CatalogKind, input: any
 
 export async function adminList(kind: CatalogKind, opts: { status?: string; search?: string; page?: number }) {
   await ensureCatalogTables();
-  const items = (await query<any>('SELECT * FROM catalog_items WHERE kind = ? ORDER BY sort ASC, id DESC', [kind])).map(publicItem);
+  const items = (await query<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE kind = ? ORDER BY sort ASC, id DESC`, [kind])).map(publicItem);
 
   const where = ['kind = ?'];
   const args: any[] = [kind];
@@ -318,13 +359,21 @@ export async function adminSaveItem(kind: CatalogKind, input: any) {
   if (kind === 'flight' && (row.from_place!.length < 2 || row.to_place!.length < 2)) throw new CatalogError('Enter where the flight leaves from and goes to.');
   if (row.image_url && !/^https?:\/\//i.test(row.image_url)) throw new CatalogError('The image link must start with http:// or https://');
 
+  const img = kind === 'gift' ? readImage(input?.image) : null;
   const cols = Object.keys(row) as (keyof typeof row)[];
   if (id) {
-    const res = await execute(`UPDATE catalog_items SET ${cols.map((c) => `\`${c}\` = ?`).join(', ')} WHERE id = ? AND kind = ?`, [...cols.map((c) => row[c]), id, kind]);
-    if (!res.affectedRows) throw new CatalogError('Item not found.', 404);
+    const cur = await queryRow<any>('SELECT id, (image_data IS NOT NULL) AS has_image FROM catalog_items WHERE id = ? AND kind = ?', [id, kind]);
+    if (!cur) throw new CatalogError('Item not found.', 404);
+    if (kind === 'gift' && !img && !Number(cur.has_image) && !row.image_url) throw new CatalogError('Upload a photo of the gift.');
+    await execute(`UPDATE catalog_items SET ${cols.map((c) => `\`${c}\` = ?`).join(', ')} WHERE id = ? AND kind = ?`, [...cols.map((c) => row[c]), id, kind]);
+    if (img) await execute('UPDATE catalog_items SET image_data = ?, image_mime = ?, image_ver = image_ver + 1 WHERE id = ?', [img.data, img.mime, id]);
     return id;
   }
-  const res = await execute(`INSERT INTO catalog_items (kind, ${cols.map((c) => `\`${c}\``).join(', ')}) VALUES (?, ${cols.map(() => '?').join(', ')})`, [kind, ...cols.map((c) => row[c])]);
+  if (kind === 'gift' && !img) throw new CatalogError('Upload a photo of the gift.');
+  const res = await execute(
+    `INSERT INTO catalog_items (kind, ${cols.map((c) => `\`${c}\``).join(', ')}, image_data, image_mime, image_ver) VALUES (?, ${cols.map(() => '?').join(', ')}, ?, ?, 1)`,
+    [kind, ...cols.map((c) => row[c]), img?.data ?? null, img?.mime ?? null]
+  );
   return Number(res.insertId);
 }
 
