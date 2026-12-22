@@ -148,7 +148,7 @@ async function runAllTests() {
     const userPayload = {
       id: 101,
       username: 'test_admin',
-      email: 'admin@xavierstore.com',
+      email: 'admin@xavierstoree.com',
       role: 'admin'
     };
 
@@ -232,7 +232,7 @@ async function runAllTests() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: 'Automated Test User',
-        email: 'test@xavierstore.com',
+        email: 'test@xavierstoree.com',
         phone: '08012345678',
         subject: 'Migration Verification',
         message: 'This is a test message to verify the contact API against staging DB.'

@@ -151,7 +151,7 @@ const C = {
 const FONT = `-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif`;
 const MONO = `'SFMono-Regular', Menlo, Consolas, 'Courier New', monospace`;
 
-const appUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstore.com').replace(/\/+$/, '');
+const appUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstoree.com').replace(/\/+$/, '');
 
 /** The uploaded dark-mode logo (Admin → Settings → Branding) when there is one, else the built-in Xavierstore logo (all-white, for the blue header). */
 async function emailLogoUrl(siteName: string): Promise<string | null> {

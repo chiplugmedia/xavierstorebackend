@@ -2,16 +2,16 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
 /** The website (frontend) — set NEXT_PUBLIC_APP_URL in .env to change it */
-const FRONTEND_URL = (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstore.com').replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstoree.com').replace(/\/+$/, '');
 /** This API's own address (same-origin calls from admin tools etc.) */
-const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://app.xavierstore.com').replace(/\/+$/, '');
+const API_URL = (process.env.NEXT_PUBLIC_API_URL || 'https://app.xavierstoree.com').replace(/\/+$/, '');
 
 /** Only these sites may call the API from a browser with the user's login */
 const ALLOWED_ORIGINS = new Set([
   FRONTEND_URL,
-  'https://xavierstore.com',
-  'https://www.xavierstore.com',
-  'https://app.xavierstore.com',
+  'https://xavierstoree.com',
+  'https://www.xavierstoree.com',
+  'https://app.xavierstoree.com',
   API_URL,
   // local development
   'http://localhost:3000',

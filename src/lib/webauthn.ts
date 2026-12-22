@@ -47,7 +47,7 @@ export function getWebAuthnConfig(req: NextRequest) {
   if (!rpID) {
     try {
       const parsedUrl = new URL(expectedOrigin);
-      rpID = parsedUrl.hostname; // e.g., "localhost" or "xavierstore.com"
+      rpID = parsedUrl.hostname; // e.g., "localhost" or "xavierstoree.com"
     } catch {
       rpID = 'localhost';
     }

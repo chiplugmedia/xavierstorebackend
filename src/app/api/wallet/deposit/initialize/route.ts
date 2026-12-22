@@ -6,7 +6,7 @@ import { BachsError, BACHS_MIN_NGN, createDepositCheckout, getBachsConfig, type 
 import { createDsocioLink, DsocioError, DSOCIOPAY_MIN_NGN, DSOCIOPAY_SOURCE, dsocioMethodsOn, getDsocioConfig } from '@/lib/dsociopay';
 
 /** Where the customer returns after paying — always our own site (never taken from the request body) */
-const siteUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstore.com').replace(/\/+$/, '');
+const siteUrl = () => (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstoree.com').replace(/\/+$/, '');
 
 /** GET /api/wallet/deposit/initialize: which online gateways are on, and their methods (no secrets) */
 export async function GET(req: NextRequest) {

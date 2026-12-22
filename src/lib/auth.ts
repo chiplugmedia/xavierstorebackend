@@ -12,9 +12,9 @@ import {
 } from './session-store';
 
 export const COOKIE_NAME = 'logtek_session';
-/** Shared by the site (xavierstore.com) and the API (app.xavierstore.com) so both see the login cookie */
+/** Shared by the site (xavierstoree.com) and the API (app.xavierstoree.com) so both see the login cookie */
 /** Set COOKIE_DOMAIN= (empty) for local hosting (e.g. XAMPP on localhost): the cookie then belongs to the current host only */
-const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN === undefined ? '.xavierstore.com' : process.env.COOKIE_DOMAIN.trim() || undefined;
+const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN === undefined ? '.xavierstoree.com' : process.env.COOKIE_DOMAIN.trim() || undefined;
 
 /** Signing key for login tokens. JWT_SECRET must be set in .env: there is no built-in fallback. */
 function jwtKey(): Uint8Array {
