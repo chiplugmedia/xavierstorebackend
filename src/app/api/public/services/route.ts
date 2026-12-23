@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 import { query } from '@/lib/db';
 import { successResponse } from '@/lib/session';
-import { accountProducts, detectPlatform, numberServices } from '@/lib/codedfone/catalog';
+import { accountProducts, detectPlatform } from '@/lib/codedfone/catalog';
+import { publicNumbers } from '@/lib/fivesim';
 import { getCfSettings } from '@/lib/codedfone/sync';
 import { getVtuPublicCatalog } from '@/lib/vtu';
 
@@ -30,51 +31,8 @@ export async function GET(req: NextRequest) {
     }
 
     if (type === 'numbers') {
-      if (!settings.numbers_api_key) return successResponse({ connected: false, countries: [], items: [] });
-      const LIVE = `s.is_active = 1 AND s.is_available = 1 AND s.stock > 0 AND c.is_active = 1 AND c.is_available = 1`;
-
-      // countries that have at least one service in stock (most services first)
-      const countries = (
-        await query<any>(
-          `SELECT c.id, c.name, COUNT(*) AS services
-             FROM cf_number_services s JOIN cf_countries c ON c.id = s.country_id
-            WHERE ${LIVE}
-            GROUP BY c.id, c.name
-            ORDER BY services DESC, c.name ASC`
-        )
-      ).map((r: any) => ({ id: Number(r.id), name: r.name, services: Number(r.services) }));
-
-      const countryId = Number(req.nextUrl.searchParams.get('country')) || 0;
-      let items;
-      if (countryId) {
-        // one country: its own price and stock per service
-        const rows = await query<any>(
-          `SELECT s.service_code AS code, s.name, COALESCE(s.custom_price, s.price) AS price, s.stock
-             FROM cf_number_services s JOIN cf_countries c ON c.id = s.country_id
-            WHERE s.country_id = ? AND ${LIVE}
-            ORDER BY s.name ASC`,
-          [countryId]
-        );
-        items = rows.map((r: any) => ({
-          id: r.code,
-          name: r.name,
-          price: Number(r.price),
-          stock: Number(r.stock),
-          countries: 1,
-          platform: detectPlatform(r.name),
-        }));
-      } else {
-        // all countries: lowest price per service
-        items = (await numberServices()).map((s) => ({
-          id: s.code,
-          name: s.name,
-          price: s.fromPrice,
-          stock: s.stock,
-          countries: s.countries,
-          platform: s.platform,
-        }));
-      }
-      return successResponse({ connected: true, countries, items });
+      // 5sim.net: live countries, apps and sell prices (never provider costs)
+      return successResponse(await publicNumbers(Number(req.nextUrl.searchParams.get('country')) || 0));
     }
 
     // boost (default)
