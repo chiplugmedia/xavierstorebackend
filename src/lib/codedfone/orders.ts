@@ -5,7 +5,7 @@ import { ensureCodedfoneTables } from './schema';
 import { getCfSettings, keyFor, logsSupplierFor } from './sync';
 import { numbersApi, smmApi, CodedfoneError } from './client';
 import { awardReferralCommission, reverseReferralCommission } from '@/lib/referrals';
-import { ALL_ORDERS, ensureAllOrderTables } from '@/lib/allOrders';
+import { ALL_ORDERS, ensureAllOrderTables, userActivitySql, ACTIVITY_PRODUCTS, type ActivityProduct } from '@/lib/allOrders';
 
 /**
  * User purchases of CodedFone products, paid from the user's wallet (users.funds).
@@ -641,7 +641,8 @@ export async function adminResolveOrder(orderId: number, resolution: 'refund' | 
  * charge minus anything refunded.
  */
 export async function analyticsForUser(username: string, days: number) {
-  await ensureAllOrderTables(); // shop orders + bill payments
+  // every service: shop (boost, accounts, numbers), 5sim numbers, bills, eSIM, flights, gifts, verification, voice notes
+  const ALL = await userActivitySql();
   const uid = await userIdOf(username);
   const span = [7, 30, 90].includes(days) ? days : 30;
   const SPENT = `(charge - CASE WHEN refunded = 1 THEN COALESCE(refund_amount, 0) ELSE 0 END)`;
@@ -649,23 +650,20 @@ export async function analyticsForUser(username: string, days: number) {
 
   const totals = await queryRow<any>(
     `SELECT COUNT(*) orders, COALESCE(SUM(${SPENT}), 0) spent, COUNT(DISTINCT DATE(created_at)) activeDays
-       FROM ${ALL_ORDERS} a WHERE user_id = ? AND ${SINCE}`,
+       FROM ${ALL} a WHERE user_id = ? AND ${SINCE}`,
     [uid]
   );
   const byProduct = await query<any>(
     `SELECT product, COUNT(*) orders, COALESCE(SUM(${SPENT}), 0) spent
-       FROM ${ALL_ORDERS} a WHERE user_id = ? AND ${SINCE} GROUP BY product`,
+       FROM ${ALL} a WHERE user_id = ? AND ${SINCE} GROUP BY product`,
     [uid]
   );
   const daily = await query<any>(
     `SELECT DATE_FORMAT(created_at, '%Y-%m-%d') day, COUNT(*) orders, COALESCE(SUM(${SPENT}), 0) spent
-       FROM ${ALL_ORDERS} a WHERE user_id = ? AND ${SINCE} GROUP BY day`,
+       FROM ${ALL} a WHERE user_id = ? AND ${SINCE} GROUP BY day`,
     [uid]
   );
-  const open = await queryRow<any>(
-    `SELECT COUNT(*) n FROM ${ALL_ORDERS} a WHERE user_id = ? AND status IN (${OPEN_STATUSES.map(() => '?').join(',')}, 'review')`,
-    [uid, ...OPEN_STATUSES]
-  );
+  const open = await queryRow<any>(`SELECT COALESCE(SUM(is_open), 0) n FROM ${ALL} a WHERE user_id = ?`, [uid]);
   const today = await queryRow<any>(`SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') d`);
 
   // one entry per day (including days with nothing), oldest first
@@ -679,14 +677,10 @@ export async function analyticsForUser(username: string, days: number) {
     return { day: key, orders: Number(row?.orders || 0), spent: round2(Number(row?.spent || 0)) };
   });
 
-  const products = {
-    smm: { orders: 0, spent: 0 },
-    log: { orders: 0, spent: 0 },
-    number: { orders: 0, spent: 0 },
-    vtu: { orders: 0, spent: 0 }, // bill payments
-  } as Record<CfOrderProduct | 'vtu', { orders: number; spent: number }>;
+  const products = Object.fromEntries(ACTIVITY_PRODUCTS.map((k) => [k, { orders: 0, spent: 0 }])) as Record<ActivityProduct, { orders: number; spent: number }>;
   for (const p of byProduct) {
-    if (p.product in products) products[p.product as CfOrderProduct | 'vtu'] = { orders: Number(p.orders), spent: round2(Number(p.spent)) };
+    const k = String(p.product) as ActivityProduct;
+    if (k in products) products[k] = { orders: Number(p.orders), spent: round2(Number(p.spent)) };
   }
 
   const orders = Number(totals?.orders || 0);
