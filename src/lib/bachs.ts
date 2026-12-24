@@ -276,6 +276,29 @@ export async function createDepositCheckout(opts: {
   return out;
 }
 
+/** Hosted checkout for a guest purchase (no account): paid by card / transfer, then the order is placed */
+export async function createGuestCheckout(opts: { reference: string; amount: number; email: string; description: string; successUrl: string; cancelUrl: string }) {
+  const cfg = await getBachsConfig();
+  if (!cfg.enabled || !cfg.secretKey) throw new BachsError('Card payments are turned off right now. Please create an account and pay from your wallet.', 503);
+  const methods = cfg.methods.length ? cfg.methods : (['card'] as BachsMethod[]);
+  const out = await bachsRequest<{ checkout_id: string; checkout_url: string; status: string; expires_at: string }>(cfg, '/v1/checkout-sessions', {
+    method: 'POST',
+    idempotencyKey: `guest-${opts.reference}`,
+    body: {
+      pricing: { currency: 'NGN', amount: money(opts.amount), price_type: 'fixed' },
+      customer: { email: opts.email },
+      payment_method_types: methods.map((m) => CORRIDOR[m]),
+      reference: opts.reference,
+      metadata: { purpose: 'guest_order', reference: opts.reference, item: opts.description.slice(0, 120) },
+      success_url: opts.successUrl,
+      cancel_url: opts.cancelUrl,
+      expires_in_minutes: 60,
+    },
+  });
+  if (!out?.checkout_id || !out?.checkout_url) throw new BachsError('The payment gateway did not return a checkout link.', 502);
+  return out;
+}
+
 export async function getCheckoutSession(checkoutId: string) {
   if (!/^chk_[A-Za-z0-9]+$/.test(checkoutId)) throw new BachsError('Invalid checkout id.', 400);
   const cfg = await getBachsConfig();
@@ -323,7 +346,7 @@ export async function verifyBachsWebhook(rawBody: string, headers: Headers): Pro
 /* ------------------------------ crediting ---------------------------- */
 
 const sqlNow = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
-const toKobo = (v: unknown) => Math.round(Number(v) * 100);
+export const toKobo = (v: unknown) => Math.round(Number(v) * 100);
 
 export type CreditResult =
   | { status: 'credited'; username: string; email: string; firstname: string; amount: number; balanceAfter: number; reference: string }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { sendMail } from '@/lib/email';
 import { creditBachsDeposit, verifyBachsWebhook } from '@/lib/bachs';
 import { handleAccountEvent, handleVirtualAccountDeposit, sweepPending } from '@/lib/bachsVirtualAccount';
+import { handleGuestPaymentEvent } from '@/lib/guestCheckout';
 
 export const dynamic = 'force-dynamic';
 
@@ -60,6 +61,9 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({ received: true, virtualAccount: va.result });
     }
+
+    // A guest checkout (no account): place the order it paid for
+    if (await handleGuestPaymentEvent(d)) return NextResponse.json({ received: true, guest: true });
 
     const result = await creditBachsDeposit({
       reference: d.reference || null,

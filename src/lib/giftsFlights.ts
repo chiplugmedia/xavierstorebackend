@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { query, queryRow, execute, withTransaction } from '@/lib/db';
 import { sendMail } from '@/lib/email';
+import { GUEST_USERNAME } from '@/lib/guestAccount';
 
 /* ------------------------------------------------------------------ */
 /* Sending of Gifts + Flight Tickets + eSIM products, paid from the     */
@@ -398,8 +399,8 @@ async function addEarning(conn: PoolConnection, username: string, type: string, 
   ]);
 }
 
-/** Pay from the wallet and save the order (price comes from the catalogue, never the client) */
-export async function placeOrder(username: string, kind: CatalogKind, input: any) {
+/** Check an order and work out its price (from the catalogue, never the client) without charging anything */
+export async function quoteCatalogOrder(kind: CatalogKind, input: any) {
   await ensureCatalogTables();
   const item = await queryRow<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE id = ? AND kind = ? AND active = 1`, [Math.floor(num(input?.itemId)), kind]);
   if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : kind === 'esim' ? 'That eSIM is no longer available.' : 'That flight ticket is no longer available.', 404);
@@ -407,9 +408,17 @@ export async function placeOrder(username: string, kind: CatalogKind, input: any
   const unit = round2(quoted ?? (Number(item.price) || 0));
   const charge = round2(unit * qty);
   if (!(charge > 0)) throw new CatalogError('This item has no price yet. Please try again later.', 409);
+  return { item, qty, details, unit, charge, itemName: String(name || item.name) };
+}
 
-  const itemName = name || item.name;
+/**
+ * Pay from the wallet and save the order (price comes from the catalogue, never the client).
+ * opts.guestEmail: a guest checkout (already paid by card) placed through the guest account.
+ */
+export async function placeOrder(username: string, kind: CatalogKind, input: any, opts: { guestEmail?: string } = {}) {
+  const { item, qty, details, unit, charge, itemName } = await quoteCatalogOrder(kind, input);
   details.item = publicItem(item);
+  if (opts.guestEmail) details.guestEmail = opts.guestEmail;
 
   const requestId = `${PREFIX[kind]}${Date.now()}${crypto.randomBytes(5).toString('hex')}`.toUpperCase();
   const id = await withTransaction(async (conn) => {
@@ -419,11 +428,12 @@ export async function placeOrder(username: string, kind: CatalogKind, input: any
     const st = str(me.status).toLowerCase();
     if (st === 'suspended' || st === 'banned') throw new CatalogError('Your account cannot make purchases right now. Contact support.', 403);
 
+    // a double tap guard; guest orders are already one per payment
     const [dup] = await conn.execute<any[]>(
       `SELECT id FROM catalog_orders WHERE user_id = ? AND item_id = ? AND created_at > (NOW() - INTERVAL 30 SECOND) LIMIT 1`,
       [me.id, item.id]
     );
-    if ((dup as any[]).length) throw new CatalogError('You just placed this order. Check your orders below before trying again.', 409, 'DUPLICATE');
+    if (username !== GUEST_USERNAME && (dup as any[]).length) throw new CatalogError('You just placed this order. Check your orders below before trying again.', 409, 'DUPLICATE');
 
     if ((parseFloat(me.funds || '0') || 0) + 1e-9 < charge) throw new CatalogError('Insufficient wallet balance. Please fund your wallet.', 402, 'NSF');
     await conn.execute('UPDATE users SET funds = funds - ? WHERE id = ?', [charge, me.id]);
@@ -479,7 +489,10 @@ export async function adminList(kind: CatalogKind, opts: { status?: string; sear
         const u = await queryRow<any>('SELECT email, firstname FROM users WHERE username = ? LIMIT 1', [o.username]);
         // send to the email typed on the order form if there is one, else the account email
         const formEmail = (Array.isArray(pub.details?.fields) ? pub.details.fields : []).find((f: any) => EMAIL.test(String(f?.value || '')))?.value || '';
-        return { ...pub, username: o.username, userEmail: u?.email || '', firstName: u?.firstname || '', suggestedEmail: formEmail || u?.email || '' };
+        // guest checkout: no account, the buyer's email is the only contact
+        const guestEmail = String(pub.details?.guestEmail || '');
+        if (guestEmail) return { ...pub, username: o.username, guest: true, userEmail: guestEmail, firstName: '', suggestedEmail: guestEmail };
+        return { ...pub, username: o.username, guest: false, userEmail: u?.email || '', firstName: u?.firstname || '', suggestedEmail: formEmail || u?.email || '' };
       })
     ),
     stats: { orders: Number(stats?.orders || 0), revenue: Number(stats?.revenue || 0), open: Number(stats?.open || 0) },

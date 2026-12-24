@@ -245,6 +245,12 @@ async function quote(input: PlaceOrderInput): Promise<Quote> {
   throw new ShopError('Unknown product.');
 }
 
+/** Price and checks for an order, without charging anything (guest checkout quotes with this) */
+export async function quoteShopOrder(input: PlaceOrderInput) {
+  await ensureCodedfoneTables();
+  return quote(input);
+}
+
 export async function placeOrder(username: string, input: PlaceOrderInput) {
   await ensureCodedfoneTables();
   const settings = await getCfSettings();

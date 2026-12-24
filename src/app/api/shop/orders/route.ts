@@ -2,11 +2,15 @@ import { NextRequest } from 'next/server';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
 import { placeOrder, listOrdersForUser, orderSummaryForUser, ShopError } from '@/lib/codedfone/orders';
 import { listVtuOrdersAsShop, vtuSummaryForUser } from '@/lib/vtu';
+import { listExtraOrders, EXTRA_PRODUCTS } from '@/lib/userOrders';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-/** GET /api/shop/orders?product=number|log|smm|vtu — the user's orders incl. bill payments (open ones are refreshed). */
+/**
+ * GET /api/shop/orders?product=number|log|smm|vtu|fsnum|esim|flight|gift|verify|voice
+ * The user's orders from every service, newest first (open ones are refreshed).
+ */
 export async function GET(req: NextRequest) {
   const auth = await requireAuth(undefined, req);
   if ('status' in auth) return auth;
@@ -21,11 +25,12 @@ export async function GET(req: NextRequest) {
     }
     const product = req.nextUrl.searchParams.get('product') || undefined;
     if (product === 'vtu') return successResponse({ orders: await listVtuOrdersAsShop(username) });
+    if (product && (EXTRA_PRODUCTS as string[]).includes(product)) return successResponse({ orders: await listExtraOrders(username, product) });
     const orders: any[] = await listOrdersForUser(username, product);
     if (!product) {
-      // bill payments are listed together with shop orders, newest first
-      const bills = await listVtuOrdersAsShop(username).catch(() => []);
-      orders.push(...bills);
+      // bill payments and every other service are listed together with shop orders, newest first
+      const [bills, extra] = await Promise.all([listVtuOrdersAsShop(username).catch(() => []), listExtraOrders(username)]);
+      orders.push(...bills, ...extra);
       orders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     }
     return successResponse({ orders });
