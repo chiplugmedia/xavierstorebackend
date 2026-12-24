@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyGgWebhook } from '@/lib/globalgle';
-import { handleEsimEvent } from '@/lib/esim';
 import { handleVerificationEvent } from '@/lib/verification';
 
 export const dynamic = 'force-dynamic';
@@ -28,10 +27,6 @@ export async function POST(req: NextRequest) {
   }
   const event = String(evt?.event || '');
   try {
-    if (event.startsWith('esim.order.')) {
-      const result = await handleEsimEvent(event, evt?.data || {}, raw);
-      return NextResponse.json({ received: true, result });
-    }
     if (event.startsWith('verification.')) {
       const result = await handleVerificationEvent(event, evt?.data || {}, raw);
       return NextResponse.json({ received: true, result });

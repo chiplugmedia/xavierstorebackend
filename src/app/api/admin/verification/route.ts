@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
       case 'recheck':
         return successResponse({}, await adminResolveVerification(Number(body.id), body.action));
       case 'save': {
-        // only this page's own settings: the key and ₦ rate are managed on the eSIM page
+        // only this page's own settings: the key and ₦ rate are managed on Admin → Globalgle API
         const settings = await saveGgSettings({
           ...(body.markups?.verification !== undefined ? { markups: { verification: body.markups.verification } } : {}),
           ...(typeof body.enabled?.verification === 'boolean' ? { enabled: { verification: body.enabled.verification } } : {}),

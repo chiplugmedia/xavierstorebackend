@@ -3,7 +3,7 @@ import { query, execute } from '@/lib/db';
 
 /* ------------------------------------------------------------------ */
 /* Globalgle Developers API (https://tudowebs.com/api/v1)               */
-/* Shared by every service bought through it (eSIM first).              */
+/* Shared by Account Verification and Voice Notes.                      */
 /*  - Auth: Authorization: Bearer gg_live_…                             */
 /*  - Errors: { error: "<code>", message }                              */
 /*  - Paid POSTs carry an Idempotency-Key (our own order reference)     */
@@ -67,15 +67,14 @@ function unseal(stored: string) {
   }
 }
 
-export type GgService = 'esim' | 'travel' | 'verification' | 'voice';
-export const GG_SERVICES: GgService[] = ['esim', 'travel', 'verification', 'voice'];
+/** Globalgle services this site sells (its eSIM was removed: eSIMs are now admin-listed products) */
+export type GgService = 'verification' | 'voice';
+export const GG_SERVICES: GgService[] = ['verification', 'voice'];
 
 export type GgConfig = {
   apiKey: string;
   webhookSecret: string;
   usdRate: number;
-  /** USD we expect a QR reissue to cost (charged up front; the real charge is recorded) */
-  reissueUsd: number;
   /** smallest price for one voice note / transcription (₦): per-second costs are tiny */
   voiceMinNaira: number;
   markups: Record<GgService, number>;
@@ -101,14 +100,11 @@ export async function getGgConfig(): Promise<GgConfig> {
     apiKey: unseal(m.get('gg_api_key') || ''),
     webhookSecret: unseal(m.get('gg_webhook_secret') || ''),
     usdRate: Number(m.get('gg_usd_rate')) || 0,
-    reissueUsd: m.has('gg_reissue_usd') && Number.isFinite(Number(m.get('gg_reissue_usd'))) ? Number(m.get('gg_reissue_usd')) : 2.5,
     markups: {
-      esim: Number.isFinite(Number(markups.esim)) ? Number(markups.esim) : 10,
-      travel: Number.isFinite(Number(markups.travel)) ? Number(markups.travel) : 10,
       verification: Number.isFinite(Number(markups.verification)) ? Number(markups.verification) : 10,
       voice: Number.isFinite(Number(markups.voice)) ? Number(markups.voice) : 50,
     },
-    enabled: { esim: enabled.esim === true, travel: enabled.travel === true, verification: enabled.verification === true, voice: enabled.voice === true },
+    enabled: { verification: enabled.verification === true, voice: enabled.voice === true },
     voiceMinNaira: m.has('gg_voice_min') && Number.isFinite(Number(m.get('gg_voice_min'))) ? Number(m.get('gg_voice_min')) : 20,
   };
 }
@@ -123,7 +119,6 @@ export async function getGgPublicSettings() {
     hasWebhookSecret: !!c.webhookSecret,
     webhookSecretHint: hint(c.webhookSecret),
     usdRate: c.usdRate,
-    reissueUsd: c.reissueUsd,
     voiceMinNaira: c.voiceMinNaira,
     markups: c.markups,
     enabled: c.enabled,
@@ -150,11 +145,6 @@ export async function saveGgSettings(input: any) {
     const r = Number(input.usdRate);
     if (!Number.isFinite(r) || r < 0 || r > 100000) throw new GgError('Enter how many naira $1 is worth.');
     await setKey('gg_usd_rate', String(r));
-  }
-  if (input.reissueUsd !== undefined && input.reissueUsd !== '') {
-    const r = Number(input.reissueUsd);
-    if (!Number.isFinite(r) || r < 0 || r > 1000) throw new GgError('Enter the reissue cost in USD.');
-    await setKey('gg_reissue_usd', String(r));
   }
   if (input.voiceMinNaira !== undefined && input.voiceMinNaira !== '') {
     const r = Number(input.voiceMinNaira);
@@ -260,13 +250,15 @@ export async function testGgConnection() {
   if (r.http === 403) throw new GgError('The key works, but there is no active Globalgle API plan (plan_required).', 400, str(r.json?.error) || 'plan_required');
   if (r.http < 200 || r.http >= 300) throw new GgError(str(r.json?.message) || `Globalgle answered HTTP ${r.http}.`, 400);
   const services: any[] = Array.isArray(r.json?.services) ? r.json.services : [];
-  const esim = services.find((s) => str(s.slug) === 'esim');
-  const travel = services.find((s) => /travel/i.test(str(s.slug)));
+  const pick = (re: RegExp) => {
+    const s = services.find((x) => re.test(str(x.slug)));
+    return s ? { inPlan: !!s.in_plan, available: !!s.available, keyHasScope: s.key_has_scope !== false } : null;
+  };
   return {
-    travel: travel ? { inPlan: !!travel.in_plan, available: !!travel.available } : null,
     plan: str(r.json?.plan?.name) || null,
     expiresAt: r.json?.plan?.expires_at || null,
-    esim: esim ? { inPlan: !!esim.in_plan, available: !!esim.available, discountPct: Number(esim.discount_pct) || 0, keyHasScope: esim.key_has_scope !== false } : null,
+    verification: pick(/verif/i),
+    voice: pick(/voice/i),
   };
 }
 
