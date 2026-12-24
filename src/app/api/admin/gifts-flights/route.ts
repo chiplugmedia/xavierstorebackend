@@ -1,8 +1,9 @@
 import { NextRequest } from 'next/server';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
-import { asKind, adminList, adminSaveItem, adminDeleteItem, adminUpdateOrder, CatalogError } from '@/lib/giftsFlights';
+import { asKind, adminList, adminSaveItem, adminDeleteItem, adminUpdateOrder, adminApproveOrder, CatalogError } from '@/lib/giftsFlights';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 /** GET /api/admin/gifts-flights?kind=gift|flight&status=&search=&page= — catalogue + orders */
 export async function GET(req: NextRequest) {
@@ -24,6 +25,7 @@ export async function GET(req: NextRequest) {
  *   { kind, action: 'saveItem', item: {...} }      add or edit (with item.id)
  *   { kind, action: 'deleteItem', id }
  *   { kind, action: 'order', id, status, note? }    cancelled → refund
+ *   { kind, action: 'approve', id, to, subject, message, pdf?, pdfName? }  eSIM / flight: email the buyer, then completed
  */
 export async function POST(req: NextRequest) {
   const auth = await requireAuth(['admin'], req);
@@ -41,6 +43,8 @@ export async function POST(req: NextRequest) {
         return successResponse({}, 'Removed.');
       case 'order':
         return successResponse({}, await adminUpdateOrder(kind, Number(body.id) || 0, body));
+      case 'approve':
+        return successResponse({}, await adminApproveOrder(kind, Number(body.id) || 0, body));
       default:
         return errorResponse('Unknown action.', 400);
     }

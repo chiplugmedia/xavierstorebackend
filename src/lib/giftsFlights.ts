@@ -1,14 +1,17 @@
 import crypto from 'crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { query, queryRow, execute, withTransaction } from '@/lib/db';
+import { sendMail } from '@/lib/email';
 
 /* ------------------------------------------------------------------ */
 /* Sending of Gifts + Flight Tickets + eSIM products, paid from the     */
 /* user's wallet. eSIM products carry an admin-built order form        */
 /* (fields such as Email, IMEI, EID) that the buyer fills in.          */
 /*                                                                      */
-/*  - Admins keep a catalogue: gifts (name, price) and flight offers    */
-/*    (route, airline, cabin, price per passenger).                     */
+/*  - Admins keep a catalogue: gifts (name, price) and flight          */
+/*    destinations (city, airport code, one-way fare per cabin).        */
+/*    A flight order is a search: trip, from, to, dates, travellers,   */
+/*    cabin; the fare × travellers (× 2 for return) is charged.        */
 /*  - A user picks an item, fills in the details (recipient / trip),    */
 /*    and the price is taken from the wallet in one DB transaction.     */
 /*  - Admins fulfil the order by hand: processing → completed (with a   */
@@ -46,6 +49,9 @@ const LABEL: Record<CatalogKind, string> = { gift: 'Gift', flight: 'Flight ticke
 /** One box on an eSIM product's order form */
 export type FormField = { label: string; type: 'text' | 'email' | 'number' | 'tel'; required: boolean };
 const FIELD_TYPES = ['text', 'email', 'number', 'tel'];
+/** Products with an admin-built order form, delivered by email when the admin approves */
+const FORM_KINDS: CatalogKind[] = ['esim', 'flight'];
+export const isFormKind = (k: CatalogKind) => FORM_KINDS.includes(k);
 
 export const STATUSES = ['pending', 'processing', 'completed', 'cancelled'] as const;
 export type OrderStatus = (typeof STATUSES)[number];
@@ -81,6 +87,8 @@ export async function ensureCatalogTables() {
     ['subtitle', 'VARCHAR(160) NULL'],
     ['delivery', 'VARCHAR(60) NULL'],
     ['form_fields', 'TEXT NULL'],
+    // flight destinations: one-way fare per traveller for each cabin, JSON { premium, business, first } (economy = price)
+    ['fares', 'VARCHAR(255) NULL'],
   ];
   for (const [col, ddl] of cols) {
     const has = await queryRow<any>(
@@ -111,6 +119,20 @@ export async function ensureCatalogTables() {
     INDEX \`idx_catalog_order_user\` (\`user_id\`, \`created_at\`),
     INDEX \`idx_catalog_order_kind\` (\`kind\`, \`status\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // delivery by email (eSIM / flights): who it went to, when, the subject, and whether a PDF was attached
+  const orderCols: [string, string][] = [
+    ['delivered_to', 'VARCHAR(160) NULL'],
+    ['delivered_at', 'DATETIME NULL'],
+    ['delivery_subject', 'VARCHAR(160) NULL'],
+    ['delivery_file', 'VARCHAR(120) NULL'],
+  ];
+  for (const [col, ddl] of orderCols) {
+    const has = await queryRow<any>(
+      `SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'catalog_orders' AND COLUMN_NAME = ?`,
+      [col]
+    );
+    if (!Number(has?.n)) await execute(`ALTER TABLE \`catalog_orders\` ADD COLUMN \`${col}\` ${ddl}`);
+  }
   ensured = true;
 }
 
@@ -126,7 +148,7 @@ export const asKind = (v: any): CatalogKind => {
 
 /** Every column except the photo bytes */
 const ITEM_COLS =
-  'id, kind, name, description, category, image_url, from_place, to_place, trip, price, active, sort, image_mime, image_ver, subtitle, delivery, form_fields, (image_data IS NOT NULL) AS has_image';
+  'id, kind, name, description, category, image_url, from_place, to_place, trip, price, active, sort, image_mime, image_ver, subtitle, delivery, form_fields, fares, (image_data IS NOT NULL) AS has_image';
 
 function parseFields(s: any): FormField[] {
   try {
@@ -159,6 +181,32 @@ export async function getItemImage(id: number) {
   return r ? { data: r.image_data as Buffer, mime: String(r.image_mime || 'image/jpeg') } : null;
 }
 
+/* ------------------------------ flights: cabins & fares ------------------------------ */
+
+export const CABINS = [
+  { key: 'economy', label: 'Economy Class' },
+  { key: 'premium', label: 'Premium Economy' },
+  { key: 'business', label: 'Business Class' },
+  { key: 'first', label: 'First Class' },
+] as const;
+type CabinKey = (typeof CABINS)[number]['key'];
+
+/** One-way fare per traveller for each cabin; 0 = cabin not offered. Economy is the item's price. */
+function parseFares(r: any): Record<CabinKey, number> {
+  let extra: any = {};
+  try {
+    extra = r.fares ? JSON.parse(String(r.fares)) : {};
+  } catch {
+    extra = {};
+  }
+  return {
+    economy: Number(r.price) || 0,
+    premium: round2(Number(extra?.premium) || 0),
+    business: round2(Number(extra?.business) || 0),
+    first: round2(Number(extra?.first) || 0),
+  };
+}
+
 export function publicItem(r: any) {
   return {
     id: Number(r.id),
@@ -177,6 +225,9 @@ export function publicItem(r: any) {
     subtitle: r.subtitle || '',
     delivery: r.delivery || '',
     fields: parseFields(r.form_fields),
+    // flights: the destination's airport code and the one-way fare per cabin
+    code: r.kind === 'flight' ? r.to_place || '' : '',
+    fares: r.kind === 'flight' ? parseFares(r) : undefined,
   };
 }
 
@@ -204,6 +255,9 @@ export function publicOrder(o: any) {
     refunded: !!Number(o.refunded),
     refundAmount: Number(o.refund_amount) || 0,
     createdAt: o.created_at,
+    deliveredTo: o.delivered_to || '',
+    deliveredAt: o.delivered_at || null,
+    deliveryFile: o.delivery_file || '',
   };
 }
 
@@ -226,9 +280,10 @@ const PHONE = /^\+?[0-9 ()-]{7,20}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Check what the user typed; returns the stored details and the quantity */
-function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; details: Record<string, any> } {
+function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; details: Record<string, any>; unit?: number; name?: string } {
   const d = input?.details && typeof input.details === 'object' ? input.details : {};
-  if (kind === 'esim') {
+  if (kind === 'flight') return readFlight(item, d);
+  if (isFormKind(kind)) {
     const qty = Math.floor(num(input.quantity)) || 1;
     if (qty < 1 || qty > 20) throw new CatalogError('Quantity must be between 1 and 20.');
     const values = d.values && typeof d.values === 'object' ? d.values : {};
@@ -266,23 +321,69 @@ function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; d
     return { qty, details };
   }
 
-  const qty = Math.floor(num(input.quantity)) || 1;
-  if (qty < 1 || qty > 9) throw new CatalogError('You can book 1 to 9 passengers at a time.');
-  const names: string[] = (Array.isArray(d.passengers) ? d.passengers : []).map((p: any) => str(p, 100)).slice(0, qty);
-  const details: Record<string, any> = {
-    departDate: str(d.departDate, 10),
-    returnDate: item.trip === 'return' ? str(d.returnDate, 10) : '',
-    passengers: names,
-    contactPhone: str(d.contactPhone, 20),
-    contactEmail: str(d.contactEmail, 120),
-    note: str(d.note, 300),
+  throw new CatalogError('This item cannot be ordered.');
+}
+
+/**
+ * A flight search: trip type, from, to (the admin's destination), dates, travellers and cabin,
+ * then each traveller's name and a contact email/phone. Price = cabin fare × travellers (× 2 for return).
+ */
+function readFlight(item: any, d: any) {
+  const trip = d.trip === 'return' ? 'return' : 'one_way';
+  const cabin = CABINS.find((c) => c.key === d.cabin) || CABINS[0];
+  const fare = parseFares(item)[cabin.key];
+  if (!(fare > 0)) throw new CatalogError(`${cabin.label} is not available to ${item.name}. Choose another cabin.`);
+  const names: string[] = (Array.isArray(d.travellers) ? d.travellers : []).map((p: any) => str(p, 100));
+  const qty = names.length;
+  if (qty < 1 || qty > 9) throw new CatalogError('You can book 1 to 9 travellers at a time.');
+  const from = str(d.from, 80);
+  const departDate = str(d.departDate, 10);
+  const returnDate = trip === 'return' ? str(d.returnDate, 10) : '';
+  const contactEmail = str(d.contactEmail, 120);
+  const contactPhone = str(d.contactPhone, 20);
+  const note = str(d.note, 300);
+  if (from.length < 2) throw new CatalogError('Enter the city or airport you are flying from.');
+  if (!isDate(departDate) || departDate < today()) throw new CatalogError('Pick a departure date from today onwards.');
+  if (trip === 'return' && (!isDate(returnDate) || returnDate < departDate)) throw new CatalogError('Pick a return date on or after the departure date.');
+  if (names.some((n) => n.length < 3)) throw new CatalogError('Enter the full name of every traveller, as on their ID.');
+  if (!EMAIL.test(contactEmail)) throw new CatalogError('Enter a valid email: your ticket is sent there.');
+  if (!PHONE.test(contactPhone)) throw new CatalogError('Enter a valid phone number.');
+
+  const to = `${item.name}${item.to_place ? ` (${item.to_place})` : ''}`;
+  const tripLabel = trip === 'return' ? 'Return' : 'One way';
+  const details = {
+    trip,
+    from,
+    to,
+    toCode: item.to_place || '',
+    departDate,
+    returnDate,
+    cabin: cabin.key,
+    cabinLabel: cabin.label,
+    travellers: names,
+    contactEmail,
+    contactPhone,
+    note,
+    // the same facts as label/value pairs: shown to the admin and used to pre-fill the delivery email
+    fields: [
+      { label: 'Trip', value: tripLabel },
+      { label: 'From', value: from },
+      { label: 'To', value: to },
+      { label: 'Depart', value: departDate },
+      ...(returnDate ? [{ label: 'Return', value: returnDate }] : []),
+      { label: 'Cabin', value: cabin.label },
+      ...names.map((n, i) => ({ label: `Traveller ${i + 1}`, value: n })),
+      { label: 'Email', value: contactEmail },
+      { label: 'Phone', value: contactPhone },
+      ...(note ? [{ label: 'Note', value: note }] : []),
+    ],
   };
-  if (!isDate(details.departDate) || details.departDate < today()) throw new CatalogError('Pick a departure date from today onwards.');
-  if (item.trip === 'return' && (!isDate(details.returnDate) || details.returnDate < details.departDate)) throw new CatalogError('Pick a return date on or after the departure date.');
-  if (names.length !== qty || names.some((n) => n.length < 3)) throw new CatalogError('Enter the full name of every passenger, as on their ID.');
-  if (!PHONE.test(details.contactPhone)) throw new CatalogError('Enter a valid contact phone number.');
-  if (!EMAIL.test(details.contactEmail)) throw new CatalogError('Enter a valid contact email for the ticket.');
-  return { qty, details };
+  return {
+    qty,
+    details,
+    unit: round2(fare * (trip === 'return' ? 2 : 1)),
+    name: `${from} → ${to} · ${tripLabel} · ${cabin.label}`,
+  };
 }
 
 async function addEarning(conn: PoolConnection, username: string, type: string, amount: number, description: string, reference: string) {
@@ -301,16 +402,13 @@ async function addEarning(conn: PoolConnection, username: string, type: string, 
 export async function placeOrder(username: string, kind: CatalogKind, input: any) {
   await ensureCatalogTables();
   const item = await queryRow<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE id = ? AND kind = ? AND active = 1`, [Math.floor(num(input?.itemId)), kind]);
-  if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : kind === 'esim' ? 'That eSIM is no longer available.' : 'That flight is no longer available.', 404);
-  const { qty, details } = readDetails(kind, item, input || {});
-  const unit = round2(Number(item.price) || 0);
+  if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : kind === 'esim' ? 'That eSIM is no longer available.' : 'That flight ticket is no longer available.', 404);
+  const { qty, details, unit: quoted, name } = readDetails(kind, item, input || {});
+  const unit = round2(quoted ?? (Number(item.price) || 0));
   const charge = round2(unit * qty);
   if (!(charge > 0)) throw new CatalogError('This item has no price yet. Please try again later.', 409);
 
-  const itemName =
-    kind === 'gift' || kind === 'esim'
-      ? item.name
-      : `${item.from_place} → ${item.to_place} · ${item.name}${item.category ? ` (${item.category})` : ''}${item.trip === 'return' ? ' · Return' : ''}`;
+  const itemName = name || item.name;
   details.item = publicItem(item);
 
   const requestId = `${PREFIX[kind]}${Date.now()}${crypto.randomBytes(5).toString('hex')}`.toUpperCase();
@@ -375,7 +473,15 @@ export async function adminList(kind: CatalogKind, opts: { status?: string; sear
     total,
     page,
     limit,
-    orders: rows.map((o: any) => ({ ...publicOrder(o), username: o.username })),
+    orders: await Promise.all(
+      rows.map(async (o: any) => {
+        const pub = publicOrder(o);
+        const u = await queryRow<any>('SELECT email, firstname FROM users WHERE username = ? LIMIT 1', [o.username]);
+        // send to the email typed on the order form if there is one, else the account email
+        const formEmail = (Array.isArray(pub.details?.fields) ? pub.details.fields : []).find((f: any) => EMAIL.test(String(f?.value || '')))?.value || '';
+        return { ...pub, username: o.username, userEmail: u?.email || '', firstName: u?.firstname || '', suggestedEmail: formEmail || u?.email || '' };
+      })
+    ),
     stats: { orders: Number(stats?.orders || 0), revenue: Number(stats?.revenue || 0), open: Number(stats?.open || 0) },
   };
 }
@@ -389,33 +495,42 @@ export async function adminSaveItem(kind: CatalogKind, input: any) {
     description: str(input?.description, 500) || null,
     category: str(input?.category, 60) || null,
     image_url: str(input?.imageUrl, 500) || null,
-    from_place: kind === 'flight' ? str(input?.from, 80) : null,
-    to_place: kind === 'flight' ? str(input?.to, 80) : null,
-    trip: kind === 'flight' ? (input?.trip === 'return' ? 'return' : 'one_way') : null,
+    // flights: a destination (city in name, airport code in to_place); the user picks dates, travellers and cabin
+    from_place: null,
+    to_place: kind === 'flight' ? str(input?.code, 8).toUpperCase() || null : null,
+    trip: null,
     price,
     active: input?.active === false ? 0 : 1,
     sort: Math.floor(num(input?.sort)),
-    subtitle: kind === 'esim' ? str(input?.subtitle, 160) || null : null,
-    delivery: kind === 'esim' ? str(input?.delivery, 60) || null : null,
+    subtitle: isFormKind(kind) ? str(input?.subtitle, 160) || null : null,
+    delivery: isFormKind(kind) ? str(input?.delivery, 60) || null : null,
     form_fields: kind === 'esim' ? JSON.stringify(readFieldList(input?.fields)) : null,
+    fares:
+      kind === 'flight'
+        ? JSON.stringify({
+            premium: round2(Math.max(num(input?.fares?.premium), 0)),
+            business: round2(Math.max(num(input?.fares?.business), 0)),
+            first: round2(Math.max(num(input?.fares?.first), 0)),
+          })
+        : null,
   };
-  if (row.name.length < 2) throw new CatalogError(kind === 'flight' ? 'Enter the airline.' : kind === 'esim' ? 'Enter the product name.' : 'Enter the gift name.');
-  if (!(price > 0)) throw new CatalogError('Enter a price above ₦0.');
-  if (kind === 'flight' && (row.from_place!.length < 2 || row.to_place!.length < 2)) throw new CatalogError('Enter where the flight leaves from and goes to.');
+  if (row.name.length < 2) throw new CatalogError(kind === 'gift' ? 'Enter the gift name.' : kind === 'flight' ? 'Enter the destination city.' : 'Enter the product name.');
+  if (kind === 'flight' && !/^[A-Z]{3}$/.test(row.to_place || '')) throw new CatalogError('Enter the 3-letter airport code, e.g. YYZ.');
+  if (!(price > 0)) throw new CatalogError(kind === 'flight' ? 'Enter the Economy one-way fare above ₦0.' : 'Enter a price above ₦0.');
   if (row.image_url && !/^https?:\/\//i.test(row.image_url)) throw new CatalogError('The image link must start with http:// or https://');
 
-  const needsPhoto = kind === 'gift' || kind === 'esim';
-  const img = needsPhoto ? readImage(input?.image) : null;
+  const needsPhoto = kind !== 'flight'; // flight destinations show their airport code; a photo is optional
+  const img = readImage(input?.image);
   const cols = Object.keys(row) as (keyof typeof row)[];
   if (id) {
     const cur = await queryRow<any>('SELECT id, (image_data IS NOT NULL) AS has_image FROM catalog_items WHERE id = ? AND kind = ?', [id, kind]);
     if (!cur) throw new CatalogError('Item not found.', 404);
-    if (needsPhoto && !img && !Number(cur.has_image) && !row.image_url) throw new CatalogError(kind === 'esim' ? 'Upload a product image.' : 'Upload a photo of the gift.');
+    if (needsPhoto && !img && !Number(cur.has_image) && !row.image_url) throw new CatalogError(kind === 'gift' ? 'Upload a photo of the gift.' : 'Upload a product image.');
     await execute(`UPDATE catalog_items SET ${cols.map((c) => `\`${c}\` = ?`).join(', ')} WHERE id = ? AND kind = ?`, [...cols.map((c) => row[c]), id, kind]);
     if (img) await execute('UPDATE catalog_items SET image_data = ?, image_mime = ?, image_ver = image_ver + 1 WHERE id = ?', [img.data, img.mime, id]);
     return id;
   }
-  if (needsPhoto && !img) throw new CatalogError(kind === 'esim' ? 'Upload a product image.' : 'Upload a photo of the gift.');
+  if (needsPhoto && !img) throw new CatalogError(kind === 'gift' ? 'Upload a photo of the gift.' : 'Upload a product image.');
   const res = await execute(
     `INSERT INTO catalog_items (kind, ${cols.map((c) => `\`${c}\``).join(', ')}, image_data, image_mime, image_ver) VALUES (?, ${cols.map(() => '?').join(', ')}, ?, ?, 1)`,
     [kind, ...cols.map((c) => row[c]), img?.data ?? null, img?.mime ?? null]
@@ -472,4 +587,63 @@ export async function adminUpdateOrder(kind: CatalogKind, id: number, input: any
     }
     return status === 'completed' ? 'Order marked as completed.' : 'Order updated.';
   });
+}
+
+/* ------------------------------ approve & deliver by email ------------------------------ */
+
+const MAX_PDF = 8 * 1024 * 1024;
+
+/** data:application/pdf;base64,... → bytes (up to 8 MB) */
+function readPdf(v: any): Buffer | null {
+  const t = String(v ?? '');
+  if (!t) return null;
+  const m = /^data:application\/pdf;base64,([A-Za-z0-9+/=\s]+)$/i.exec(t);
+  if (!m) throw new CatalogError('Attach a PDF file.');
+  const data = Buffer.from(m[1], 'base64');
+  if (data.length < 5 || data.subarray(0, 5).toString('latin1') !== '%PDF-') throw new CatalogError('That file is not a valid PDF.');
+  if (data.length > MAX_PDF) throw new CatalogError('The PDF is too large. Use one under 8 MB.');
+  return data;
+}
+
+/**
+ * Approve an eSIM / flight order: email the buyer (custom subject + message, a PDF for flights),
+ * then mark it completed. Nothing changes if the email cannot be sent.
+ */
+export async function adminApproveOrder(kind: CatalogKind, id: number, input: any) {
+  await ensureCatalogTables();
+  if (!isFormKind(kind)) throw new CatalogError('Only eSIM and flight orders are approved by email.');
+  const o = await queryRow<any>('SELECT * FROM catalog_orders WHERE id = ? AND kind = ?', [id, kind]);
+  if (!o) throw new CatalogError('Order not found.', 404);
+  if (o.status === 'completed') throw new CatalogError('This order was already approved.');
+  if (o.status === 'cancelled') throw new CatalogError('This order was cancelled and refunded.');
+
+  const to = str(input?.to, 160);
+  const subject = str(input?.subject, 160);
+  const message = String(input?.message ?? '').trim().slice(0, 8000);
+  if (!EMAIL.test(to)) throw new CatalogError('Enter the email address to send it to.');
+  if (subject.length < 3) throw new CatalogError('Enter an email subject.');
+  if (message.length < 5) throw new CatalogError('Write the message the user will receive.');
+  const pdf = readPdf(input?.pdf);
+  if (kind === 'flight' && !pdf) throw new CatalogError('Attach the flight ticket PDF.');
+  const pdfName = pdf ? (str(input?.pdfName, 100).replace(/[^\w .()-]+/g, '_').replace(/\.pdf$/i, '') || 'ticket') + '.pdf' : '';
+
+  const u = await queryRow<any>('SELECT firstname, username FROM users WHERE username = ? LIMIT 1', [o.username]);
+  const sent = await sendMail({
+    to,
+    recipientName: u?.firstname || u?.username || o.username,
+    subject,
+    type: 'messagetousers',
+    // plain text: escaped and line breaks kept by the email template
+    data: { message: message.replace(/</g, '‹').replace(/>/g, '›') },
+    attachments: pdf ? [{ filename: pdfName, content: pdf, contentType: 'application/pdf' }] : undefined,
+  });
+  if (!sent.success) throw new CatalogError(`The email could not be sent${sent.error ? ` (${sent.error.slice(0, 160)})` : ''}. Check Admin → Settings → Email. The order was not changed.`, 502);
+
+  const res = await execute(
+    `UPDATE catalog_orders SET status = 'completed', delivered_to = ?, delivered_at = NOW(), delivery_subject = ?, delivery_file = ?,
+            admin_note = ? WHERE id = ? AND status IN ('pending','processing')`,
+    [to, subject, pdfName || null, `Sent to ${to}${pdfName ? ` with ${pdfName}` : ''}. Check your inbox (and spam folder).`, id]
+  );
+  if (!res.affectedRows) throw new CatalogError('The email was sent, but the order changed meanwhile. Refresh the page.', 409);
+  return `Approved. Email sent to ${to}${pdfName ? ` with ${pdfName}` : ''}.`;
 }

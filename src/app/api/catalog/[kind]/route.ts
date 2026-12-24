@@ -34,8 +34,8 @@ export async function POST(req: NextRequest, ctx: Ctx) {
       kind === 'gift'
         ? 'Gift ordered. We’ll arrange delivery and keep you updated.'
         : kind === 'esim'
-          ? 'eSIM ordered. Our team will deliver it and you’ll see the update under My eSIM orders.'
-          : 'Flight booked. Your ticket details will appear here once issued.',
+          ? 'eSIM ordered. It shows as Pending until our team approves it, then your eSIM is sent to your email.'
+          : 'Flight ticket ordered. It shows as Pending until our team approves it, then your ticket (PDF) is sent to your email.',
       201
     );
   } catch (err: any) {

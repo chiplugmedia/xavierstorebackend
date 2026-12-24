@@ -24,6 +24,8 @@ export interface EmailPayload {
   subject: string;
   type: string;
   data: Record<string, any>;
+  /** optional files, e.g. a flight ticket PDF */
+  attachments?: { filename: string; content: Buffer; contentType?: string }[];
 }
 
 export function formatPhpDatetime(d: Date = new Date()): string {
@@ -50,7 +52,7 @@ export function formatPhpDatetime(d: Date = new Date()): string {
 const OLD_BRAND = /Emmmar Motors Company Limited|Emmmar Motors|Emmmar Motor\b/g;
 const escHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
-export async function sendMail(payload: EmailPayload): Promise<{ success: boolean; messageId?: string }> {
+export async function sendMail(payload: EmailPayload): Promise<{ success: boolean; messageId?: string; error?: string }> {
   const { to, recipientName, type, data } = payload;
   const site = await getSiteInfo();
   const siteName = site.name;
@@ -91,14 +93,15 @@ export async function sendMail(payload: EmailPayload): Promise<{ success: boolea
       subject,
       html,
       text: plainText,
-      replyTo: supportEmail
+      replyTo: supportEmail,
+      ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
     });
 
     console.log(`[Email Dispatcher - Nodemailer] Sent '${type}' to ${to} (ID: ${info.messageId})`);
     return { success: true, messageId: info.messageId };
   } catch (smtpErr: any) {
     console.error(`[Email Dispatcher - SMTP Failed] '${type}' to ${to}: ${smtpErr.message}`);
-    return { success: false };
+    return { success: false, error: String(smtpErr?.message || 'SMTP error') };
   }
 }
 
