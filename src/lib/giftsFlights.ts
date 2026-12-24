@@ -11,8 +11,8 @@ import { GUEST_USERNAME } from '@/lib/guestAccount';
 /*                                                                      */
 /*  - Admins keep a catalogue: gifts (name, price) and flight          */
 /*    destinations (city, airport code, one-way fare per cabin).        */
-/*    A flight order is a search: trip, from, to, dates, travellers,   */
-/*    cabin; the fare × travellers (× 2 for return) is charged.        */
+/*    A flight order is one traveller: name, date of birth, gender,    */
+/*    trip, from, to, date; the fare (× 2 for return) is charged.      */
 /*  - A user picks an item, fills in the details (recipient / trip),    */
 /*    and the price is taken from the wallet in one DB transaction.     */
 /*  - Admins fulfil the order by hand: processing → completed (with a   */
@@ -326,65 +326,57 @@ function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; d
 }
 
 /**
- * A flight search: trip type, from, to (the admin's destination), dates, travellers and cabin,
- * then each traveller's name and a contact email/phone. Price = cabin fare × travellers (× 2 for return).
+ * The flight ticket form (one traveller per booking): Name, Date of birth, Type of flight (one way / return),
+ * Traveling from, Traveling to (the admin's destination), Gender, Date of flight, Amount.
+ * Amount = the destination's one-way fare (× 2 for a return flight), worked out here, never taken from the client.
  */
 function readFlight(item: any, d: any) {
   const trip = d.trip === 'return' ? 'return' : 'one_way';
-  const cabin = CABINS.find((c) => c.key === d.cabin) || CABINS[0];
-  const fare = parseFares(item)[cabin.key];
-  if (!(fare > 0)) throw new CatalogError(`${cabin.label} is not available to ${item.name}. Choose another cabin.`);
-  const names: string[] = (Array.isArray(d.travellers) ? d.travellers : []).map((p: any) => str(p, 100));
-  const qty = names.length;
-  if (qty < 1 || qty > 9) throw new CatalogError('You can book 1 to 9 travellers at a time.');
+  const fare = Number(item.price) || 0; // the destination's one-way fare
+  if (!(fare > 0)) throw new CatalogError(`${item.name} has no price yet. Please try again later.`, 409);
+  const name = str(d.name, 100);
+  const dob = str(d.dob, 10);
+  const gender = d.gender === 'Male' || d.gender === 'Female' ? d.gender : '';
   const from = str(d.from, 80);
   const departDate = str(d.departDate, 10);
-  const returnDate = trip === 'return' ? str(d.returnDate, 10) : '';
+  // only sent by guests (signed-in users get the ticket at their account email); optional otherwise
   const contactEmail = str(d.contactEmail, 120);
-  const contactPhone = str(d.contactPhone, 20);
-  const note = str(d.note, 300);
-  if (from.length < 2) throw new CatalogError('Enter the city or airport you are flying from.');
-  if (!isDate(departDate) || departDate < today()) throw new CatalogError('Pick a departure date from today onwards.');
-  if (trip === 'return' && (!isDate(returnDate) || returnDate < departDate)) throw new CatalogError('Pick a return date on or after the departure date.');
-  if (names.some((n) => n.length < 3)) throw new CatalogError('Enter the full name of every traveller, as on their ID.');
-  if (!EMAIL.test(contactEmail)) throw new CatalogError('Enter a valid email: your ticket is sent there.');
-  if (!PHONE.test(contactPhone)) throw new CatalogError('Enter a valid phone number.');
+  if (name.length < 3) throw new CatalogError('Enter the traveller’s full name, as on their passport or ID.');
+  const oldest = `${Number(today().slice(0, 4)) - 120}${today().slice(4)}`;
+  if (!isDate(dob) || dob >= today() || dob < oldest) throw new CatalogError('Enter a valid date of birth.');
+  if (!gender) throw new CatalogError('Choose the traveller’s gender.');
+  if (from.length < 2) throw new CatalogError('Enter the city or airport you are travelling from.');
+  if (!isDate(departDate) || departDate < today()) throw new CatalogError('Pick a flight date from today onwards.');
+  if (contactEmail && !EMAIL.test(contactEmail)) throw new CatalogError('Enter a valid email: your ticket is sent there.');
 
   const to = `${item.name}${item.to_place ? ` (${item.to_place})` : ''}`;
   const tripLabel = trip === 'return' ? 'Return' : 'One way';
+  const unit = round2(fare * (trip === 'return' ? 2 : 1));
   const details = {
     trip,
+    name,
+    dob,
+    gender,
     from,
     to,
     toCode: item.to_place || '',
     departDate,
-    returnDate,
-    cabin: cabin.key,
-    cabinLabel: cabin.label,
-    travellers: names,
+    travellers: [name],
     contactEmail,
-    contactPhone,
-    note,
-    // the same facts as label/value pairs: shown to the admin and used to pre-fill the delivery email
+    // the same facts as label/value pairs, in the order of the form: shown to the admin and the user
     fields: [
-      { label: 'Trip', value: tripLabel },
-      { label: 'From', value: from },
-      { label: 'To', value: to },
-      { label: 'Depart', value: departDate },
-      ...(returnDate ? [{ label: 'Return', value: returnDate }] : []),
-      { label: 'Cabin', value: cabin.label },
-      ...names.map((n, i) => ({ label: `Traveller ${i + 1}`, value: n })),
-      { label: 'Email', value: contactEmail },
-      { label: 'Phone', value: contactPhone },
-      ...(note ? [{ label: 'Note', value: note }] : []),
+      { label: 'Name', value: name },
+      { label: 'Date of birth', value: dob },
+      { label: 'Type of flight', value: tripLabel },
+      { label: 'Traveling from', value: from },
+      { label: 'Traveling to', value: to },
+      { label: 'Gender', value: gender },
+      { label: 'Date of flight', value: departDate },
+      { label: 'Amount', value: `₦${unit.toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` },
+      ...(contactEmail ? [{ label: 'Email', value: contactEmail }] : []),
     ],
   };
-  return {
-    qty,
-    details,
-    unit: round2(fare * (trip === 'return' ? 2 : 1)),
-    name: `${from} → ${to} · ${tripLabel} · ${cabin.label}`,
-  };
+  return { qty: 1, details, unit, name: `${from} → ${to} · ${tripLabel}` };
 }
 
 async function addEarning(conn: PoolConnection, username: string, type: string, amount: number, description: string, reference: string) {
