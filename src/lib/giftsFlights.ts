@@ -3,7 +3,9 @@ import type { PoolConnection } from 'mysql2/promise';
 import { query, queryRow, execute, withTransaction } from '@/lib/db';
 
 /* ------------------------------------------------------------------ */
-/* Sending of Gifts + Flight Tickets, paid from the user's wallet.      */
+/* Sending of Gifts + Flight Tickets + eSIM products, paid from the     */
+/* user's wallet. eSIM products carry an admin-built order form        */
+/* (fields such as Email, IMEI, EID) that the buyer fills in.          */
 /*                                                                      */
 /*  - Admins keep a catalogue: gifts (name, price) and flight offers    */
 /*    (route, airline, cabin, price per passenger).                     */
@@ -13,8 +15,8 @@ import { query, queryRow, execute, withTransaction } from '@/lib/db';
 /*    note such as a ticket number), or cancel it, which refunds.       */
 /* ------------------------------------------------------------------ */
 
-export type CatalogKind = 'gift' | 'flight';
-export const KINDS: CatalogKind[] = ['gift', 'flight'];
+export type CatalogKind = 'gift' | 'flight' | 'esim';
+export const KINDS: CatalogKind[] = ['gift', 'flight', 'esim'];
 
 export class CatalogError extends Error {
   status: number;
@@ -37,8 +39,13 @@ const timeStr = () => new Date().toTimeString().slice(0, 8);
 const isDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
 const today = () => new Date().toISOString().slice(0, 10);
 
-export const orderRef = (kind: CatalogKind, id: number) => `${kind === 'gift' ? 'GFT' : 'FLT'}-${String(id).padStart(6, '0')}`;
-const LABEL: Record<CatalogKind, string> = { gift: 'Gift', flight: 'Flight ticket' };
+const PREFIX: Record<CatalogKind, string> = { gift: 'GFT', flight: 'FLT', esim: 'ESP' };
+export const orderRef = (kind: CatalogKind, id: number) => `${PREFIX[kind] || 'ORD'}-${String(id).padStart(6, '0')}`;
+const LABEL: Record<CatalogKind, string> = { gift: 'Gift', flight: 'Flight ticket', esim: 'eSIM' };
+
+/** One box on an eSIM product's order form */
+export type FormField = { label: string; type: 'text' | 'email' | 'number' | 'tel'; required: boolean };
+const FIELD_TYPES = ['text', 'email', 'number', 'tel'];
 
 export const STATUSES = ['pending', 'processing', 'completed', 'cancelled'] as const;
 export type OrderStatus = (typeof STATUSES)[number];
@@ -70,6 +77,10 @@ export async function ensureCatalogTables() {
     ['image_data', 'MEDIUMBLOB NULL'],
     ['image_mime', 'VARCHAR(30) NULL'],
     ['image_ver', 'INT NOT NULL DEFAULT 0'],
+    // eSIM products: subtitle, delivery time, and the order form (JSON list of FormField)
+    ['subtitle', 'VARCHAR(160) NULL'],
+    ['delivery', 'VARCHAR(60) NULL'],
+    ['form_fields', 'TEXT NULL'],
   ];
   for (const [col, ddl] of cols) {
     const has = await queryRow<any>(
@@ -107,6 +118,7 @@ export const asKind = (v: any): CatalogKind => {
   const k = str(v).toLowerCase();
   if (k === 'gift' || k === 'gifts') return 'gift';
   if (k === 'flight' || k === 'flights') return 'flight';
+  if (k === 'esim' || k === 'esims') return 'esim';
   throw new CatalogError('Unknown service.', 404);
 };
 
@@ -114,7 +126,16 @@ export const asKind = (v: any): CatalogKind => {
 
 /** Every column except the photo bytes */
 const ITEM_COLS =
-  'id, kind, name, description, category, image_url, from_place, to_place, trip, price, active, sort, image_mime, image_ver, (image_data IS NOT NULL) AS has_image';
+  'id, kind, name, description, category, image_url, from_place, to_place, trip, price, active, sort, image_mime, image_ver, subtitle, delivery, form_fields, (image_data IS NOT NULL) AS has_image';
+
+function parseFields(s: any): FormField[] {
+  try {
+    const j = JSON.parse(String(s || '[]'));
+    return Array.isArray(j) ? j.filter((f) => f && typeof f.label === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 const IMAGE_TYPES: Record<string, string> = { 'image/jpeg': 'jpeg', 'image/png': 'png', 'image/webp': 'webp' };
 const MAX_IMAGE = 2 * 1024 * 1024;
@@ -153,6 +174,9 @@ export function publicItem(r: any) {
     price: Number(r.price) || 0,
     active: !!Number(r.active),
     sort: Number(r.sort) || 0,
+    subtitle: r.subtitle || '',
+    delivery: r.delivery || '',
+    fields: parseFields(r.form_fields),
   };
 }
 
@@ -204,6 +228,24 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /** Check what the user typed; returns the stored details and the quantity */
 function readDetails(kind: CatalogKind, item: any, input: any): { qty: number; details: Record<string, any> } {
   const d = input?.details && typeof input.details === 'object' ? input.details : {};
+  if (kind === 'esim') {
+    const qty = Math.floor(num(input.quantity)) || 1;
+    if (qty < 1 || qty > 20) throw new CatalogError('Quantity must be between 1 and 20.');
+    const values = d.values && typeof d.values === 'object' ? d.values : {};
+    const filled: { label: string; value: string }[] = [];
+    for (const f of parseFields(item.form_fields)) {
+      const v = str(values[f.label], 200);
+      if (!v) {
+        if (f.required) throw new CatalogError(`Enter your ${f.label}.`);
+        continue;
+      }
+      if (f.type === 'email' && !EMAIL.test(v)) throw new CatalogError(`Enter a valid ${f.label}.`);
+      if (f.type === 'number' && !/^[0-9 ]+$/.test(v)) throw new CatalogError(`${f.label} should contain numbers only.`);
+      if (f.type === 'tel' && !PHONE.test(v)) throw new CatalogError(`Enter a valid ${f.label}.`);
+      filled.push({ label: f.label, value: v });
+    }
+    return { qty, details: { fields: filled } };
+  }
   if (kind === 'gift') {
     const qty = Math.floor(num(input.quantity)) || 1;
     if (qty < 1 || qty > 20) throw new CatalogError('Quantity must be between 1 and 20.');
@@ -259,19 +301,19 @@ async function addEarning(conn: PoolConnection, username: string, type: string, 
 export async function placeOrder(username: string, kind: CatalogKind, input: any) {
   await ensureCatalogTables();
   const item = await queryRow<any>(`SELECT ${ITEM_COLS} FROM catalog_items WHERE id = ? AND kind = ? AND active = 1`, [Math.floor(num(input?.itemId)), kind]);
-  if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : 'That flight is no longer available.', 404);
+  if (!item) throw new CatalogError(kind === 'gift' ? 'That gift is no longer available.' : kind === 'esim' ? 'That eSIM is no longer available.' : 'That flight is no longer available.', 404);
   const { qty, details } = readDetails(kind, item, input || {});
   const unit = round2(Number(item.price) || 0);
   const charge = round2(unit * qty);
   if (!(charge > 0)) throw new CatalogError('This item has no price yet. Please try again later.', 409);
 
   const itemName =
-    kind === 'gift'
+    kind === 'gift' || kind === 'esim'
       ? item.name
       : `${item.from_place} → ${item.to_place} · ${item.name}${item.category ? ` (${item.category})` : ''}${item.trip === 'return' ? ' · Return' : ''}`;
   details.item = publicItem(item);
 
-  const requestId = `${kind === 'gift' ? 'GFT' : 'FLT'}${Date.now()}${crypto.randomBytes(5).toString('hex')}`.toUpperCase();
+  const requestId = `${PREFIX[kind]}${Date.now()}${crypto.randomBytes(5).toString('hex')}`.toUpperCase();
   const id = await withTransaction(async (conn) => {
     const [rows] = await conn.execute<any[]>('SELECT id, funds, status FROM users WHERE username = ? FOR UPDATE', [username]);
     const me = (rows as any[])[0];
@@ -353,28 +395,48 @@ export async function adminSaveItem(kind: CatalogKind, input: any) {
     price,
     active: input?.active === false ? 0 : 1,
     sort: Math.floor(num(input?.sort)),
+    subtitle: kind === 'esim' ? str(input?.subtitle, 160) || null : null,
+    delivery: kind === 'esim' ? str(input?.delivery, 60) || null : null,
+    form_fields: kind === 'esim' ? JSON.stringify(readFieldList(input?.fields)) : null,
   };
-  if (row.name.length < 2) throw new CatalogError(kind === 'gift' ? 'Enter the gift name.' : 'Enter the airline.');
+  if (row.name.length < 2) throw new CatalogError(kind === 'flight' ? 'Enter the airline.' : kind === 'esim' ? 'Enter the product name.' : 'Enter the gift name.');
   if (!(price > 0)) throw new CatalogError('Enter a price above ₦0.');
   if (kind === 'flight' && (row.from_place!.length < 2 || row.to_place!.length < 2)) throw new CatalogError('Enter where the flight leaves from and goes to.');
   if (row.image_url && !/^https?:\/\//i.test(row.image_url)) throw new CatalogError('The image link must start with http:// or https://');
 
-  const img = kind === 'gift' ? readImage(input?.image) : null;
+  const needsPhoto = kind === 'gift' || kind === 'esim';
+  const img = needsPhoto ? readImage(input?.image) : null;
   const cols = Object.keys(row) as (keyof typeof row)[];
   if (id) {
     const cur = await queryRow<any>('SELECT id, (image_data IS NOT NULL) AS has_image FROM catalog_items WHERE id = ? AND kind = ?', [id, kind]);
     if (!cur) throw new CatalogError('Item not found.', 404);
-    if (kind === 'gift' && !img && !Number(cur.has_image) && !row.image_url) throw new CatalogError('Upload a photo of the gift.');
+    if (needsPhoto && !img && !Number(cur.has_image) && !row.image_url) throw new CatalogError(kind === 'esim' ? 'Upload a product image.' : 'Upload a photo of the gift.');
     await execute(`UPDATE catalog_items SET ${cols.map((c) => `\`${c}\` = ?`).join(', ')} WHERE id = ? AND kind = ?`, [...cols.map((c) => row[c]), id, kind]);
     if (img) await execute('UPDATE catalog_items SET image_data = ?, image_mime = ?, image_ver = image_ver + 1 WHERE id = ?', [img.data, img.mime, id]);
     return id;
   }
-  if (kind === 'gift' && !img) throw new CatalogError('Upload a photo of the gift.');
+  if (needsPhoto && !img) throw new CatalogError(kind === 'esim' ? 'Upload a product image.' : 'Upload a photo of the gift.');
   const res = await execute(
     `INSERT INTO catalog_items (kind, ${cols.map((c) => `\`${c}\``).join(', ')}, image_data, image_mime, image_ver) VALUES (?, ${cols.map(() => '?').join(', ')}, ?, ?, 1)`,
     [kind, ...cols.map((c) => row[c]), img?.data ?? null, img?.mime ?? null]
   );
   return Number(res.insertId);
+}
+
+/** The order form an admin built: 0–12 fields, each with a label, a type and required on/off */
+function readFieldList(v: any): FormField[] {
+  const list = Array.isArray(v) ? v : [];
+  if (list.length > 12) throw new CatalogError('A product can have at most 12 fields.');
+  const seen = new Set<string>();
+  return list.map((f: any) => {
+    const label = str(f?.label, 40);
+    if (!label) throw new CatalogError('Every field needs a name, for example Email or IMEI.');
+    const key = label.toLowerCase();
+    if (seen.has(key)) throw new CatalogError(`The field “${label}” is listed twice.`);
+    seen.add(key);
+    const type = FIELD_TYPES.includes(f?.type) ? f.type : 'text';
+    return { label, type, required: f?.required !== false } as FormField;
+  });
 }
 
 export async function adminDeleteItem(kind: CatalogKind, id: number) {

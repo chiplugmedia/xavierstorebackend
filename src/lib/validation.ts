@@ -15,13 +15,14 @@ export const RegisterSchema = z.object({
   email: z.string().email('Valid Email Address is required'),
   phone: z.string().optional(),
   phonenumber: z.string().optional(),
-  gender: z.string().optional().default('male'),
+  // phone and gender are no longer asked for at sign-up (optional; can be added later in Profile)
+  gender: z.string().optional(),
   password: z.string().min(8, 'Password must be at least 8 characters'),
   confirm_password: z.string().optional(),
   confirmPassword: z.string().optional(),
 }).refine((data) => {
-  const phoneVal = data.phone || data.phonenumber;
-  return Boolean(phoneVal && phoneVal.trim().length >= 7);
+  const phoneVal = (data.phone || data.phonenumber || '').trim();
+  return !phoneVal || phoneVal.length >= 7;
 }, {
   message: 'Valid phone number is required (at least 7 digits)',
   path: ['phone']

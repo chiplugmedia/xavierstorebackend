@@ -6,7 +6,7 @@ export const dynamic = 'force-dynamic';
 
 type Ctx = { params: Promise<{ kind: string }> };
 
-/** GET /api/catalog/gifts | /api/catalog/flights — what's on sale + the user's orders */
+/** GET /api/catalog/gifts | /api/catalog/flights | /api/catalog/esim — what's on sale + the user's orders */
 export async function GET(req: NextRequest, ctx: Ctx) {
   const auth = await requireAuth(undefined, req);
   if ('status' in auth) return auth;
@@ -31,7 +31,11 @@ export async function POST(req: NextRequest, ctx: Ctx) {
     const order = await placeOrder(auth.session.username, kind, body);
     return successResponse(
       { order },
-      kind === 'gift' ? 'Gift ordered. We’ll arrange delivery and keep you updated.' : 'Flight booked. Your ticket details will appear here once issued.',
+      kind === 'gift'
+        ? 'Gift ordered. We’ll arrange delivery and keep you updated.'
+        : kind === 'esim'
+          ? 'eSIM ordered. Our team will deliver it and you’ll see the update under My eSIM orders.'
+          : 'Flight booked. Your ticket details will appear here once issued.',
       201
     );
   } catch (err: any) {

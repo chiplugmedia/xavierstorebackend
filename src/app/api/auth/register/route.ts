@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
     } = parseResult.data;
 
     const finalPhone = (phone || phonenumber || '').trim();
-    const finalGender = (gender || 'male').toLowerCase();
+    const finalGender = (gender || '').trim().toLowerCase();
 
     // 1. Check Duplicates
     const existingUser = await queryRow<{ id: number }>(
@@ -47,12 +47,14 @@ export async function POST(req: NextRequest) {
       return errorResponse('Email address is already registered.', 409);
     }
 
-    const existingPhone = await queryRow<{ id: number }>(
-      `SELECT id FROM users WHERE phone = ? LIMIT 1`,
-      [finalPhone]
-    );
-    if (existingPhone) {
-      return errorResponse('Phone number is already in use.', 409);
+    if (finalPhone) {
+      const existingPhone = await queryRow<{ id: number }>(
+        `SELECT id FROM users WHERE phone = ? LIMIT 1`,
+        [finalPhone]
+      );
+      if (existingPhone) {
+        return errorResponse('Phone number is already in use.', 409);
+      }
     }
 
     // 2. Generate Random User Code (6 chars uppercase alphanumeric)
@@ -66,25 +68,34 @@ export async function POST(req: NextRequest) {
     const mustVerify = await isEmailVerificationRequired();
 
     // 4. Insert User Record (is_verified = 0 when a code is required, else 1)
-    await execute(
-      `INSERT INTO users (
-        code, firstname, lastname, username, email, phone, gender,
-        countryname, password, is_verified, role, status, date, time
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Nigeria', ?, ?, 'user', 'active', ?, ?)`,
-      [
-        randomCode,
-        firstname,
-        lastname,
-        username,
-        email,
-        finalPhone,
-        finalGender,
-        hashedPassword,
-        mustVerify ? 0 : 1,
-        dateTime,
-        time
-      ]
-    );
+    // phone / gender are optional now: saved as NULL when not given (NULL never clashes with a
+    // unique phone index); falls back to '' on databases where the columns are NOT NULL
+    const insertUser = (blank: null | '') =>
+      execute(
+        `INSERT INTO users (
+          code, firstname, lastname, username, email, phone, gender,
+          countryname, password, is_verified, role, status, date, time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Nigeria', ?, ?, 'user', 'active', ?, ?)`,
+        [
+          randomCode,
+          firstname,
+          lastname,
+          username,
+          email,
+          finalPhone || blank,
+          finalGender || blank,
+          hashedPassword,
+          mustVerify ? 0 : 1,
+          dateTime,
+          time
+        ]
+      );
+    try {
+      await insertUser(null);
+    } catch (e: any) {
+      if (e?.code !== 'ER_BAD_NULL_ERROR') throw e;
+      await insertUser('');
+    }
 
     // 4b. Link to whoever invited them (?ref=<code>) — never blocks sign-up
     await recordReferral(username, body.ref);
