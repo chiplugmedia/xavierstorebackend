@@ -647,3 +647,72 @@ export async function adminApproveOrder(kind: CatalogKind, id: number, input: an
   if (!res.affectedRows) throw new CatalogError('The email was sent, but the order changed meanwhile. Refresh the page.', 409);
   return `Approved. Email sent to ${to}${pdfName ? ` with ${pdfName}` : ''}.`;
 }
+
+/* ------------------------------ sample items ------------------------------ */
+
+const APP_URL = (process.env.NEXT_PUBLIC_APP_URL || 'https://xavierstoree.com').replace(/\/+$/, '');
+const ESIM_FIELDS: FormField[] = [
+  { label: 'Email', type: 'email', required: true },
+  { label: 'IMEI', type: 'number', required: true },
+  { label: 'EID', type: 'number', required: false },
+  { label: 'ZIP code', type: 'text', required: false },
+];
+const ESIM_SAMPLES = [
+  { name: 'T-Mobile USA eSIM', subtitle: 'US number with unlimited talk & text · 30 days', price: 25000, image: 'esim-usa-tmobile.svg', sort: 1,
+    description: 'A US T-Mobile line on your phone as an eSIM. Fill in your email and IMEI; the QR code and activation details are sent to your email once approved.' },
+  { name: 'AT&T USA eSIM', subtitle: 'US number for calls, SMS and verification · 30 days', price: 28000, image: 'esim-usa-att.svg', sort: 2,
+    description: 'A US AT&T line as an eSIM. Make sure your phone is unlocked and supports eSIM. Activation details are emailed to you once approved.' },
+  { name: 'UK eSIM', subtitle: 'UK number + mobile data · 30 days', price: 18000, image: 'esim-uk.svg', sort: 3,
+    description: 'A UK line with data for 30 days. Great for UK verifications and travel. Delivered to your email as a QR code.' },
+  { name: 'Global Travel eSIM 10GB', subtitle: '10GB data in 100+ countries · 30 days', price: 22000, image: 'esim-global.svg', sort: 4,
+    description: 'Data-only eSIM that works across 100+ countries. Install before you travel and turn it on when you land.' },
+];
+// one-way fare per traveller in ₦: [economy, premium, business, first] (0 = not offered)
+const FLIGHT_SAMPLES: { name: string; code: string; subtitle: string; fares: [number, number, number, number] }[] = [
+  { name: 'Abuja', code: 'ABV', subtitle: 'Nigeria', fares: [120000, 0, 260000, 0] },
+  { name: 'Accra', code: 'ACC', subtitle: 'Ghana', fares: [350000, 0, 750000, 0] },
+  { name: 'Dubai', code: 'DXB', subtitle: 'United Arab Emirates', fares: [950000, 1500000, 2800000, 4500000] },
+  { name: 'Nairobi', code: 'NBO', subtitle: 'Kenya', fares: [650000, 0, 1600000, 0] },
+  { name: 'London', code: 'LHR', subtitle: 'United Kingdom', fares: [1500000, 2300000, 4200000, 7000000] },
+  { name: 'Toronto', code: 'YYZ', subtitle: 'Canada', fares: [1800000, 2700000, 4800000, 0] },
+  { name: 'New York', code: 'JFK', subtitle: 'United States', fares: [1700000, 2600000, 4600000, 7500000] },
+  { name: 'Johannesburg', code: 'JNB', subtitle: 'South Africa', fares: [800000, 0, 1900000, 0] },
+];
+
+/** Add the starter eSIM products / flight destinations; items with the same name are skipped */
+export async function adminAddSamples(kind: CatalogKind) {
+  await ensureCatalogTables();
+  if (kind === 'gift') throw new CatalogError('Sample items are only available for eSIM and flights.');
+  const have = new Set(
+    (await query<any>('SELECT name FROM catalog_items WHERE kind = ?', [kind])).map((r: any) => String(r.name).trim().toLowerCase())
+  );
+  let added = 0;
+  if (kind === 'esim') {
+    for (const x of ESIM_SAMPLES) {
+      if (have.has(x.name.toLowerCase())) continue;
+      await execute(
+        `INSERT INTO catalog_items (kind, name, description, category, image_url, price, active, sort, subtitle, delivery, form_fields)
+         VALUES ('esim', ?, ?, 'eSIM', ?, ?, 1, ?, ?, 'Within 24 hours', ?)`,
+        [x.name, x.description, `${APP_URL}/catalog/${x.image}`, x.price, x.sort, x.subtitle, JSON.stringify(ESIM_FIELDS)]
+      );
+      added++;
+    }
+  } else {
+    let sort = 1;
+    for (const x of FLIGHT_SAMPLES) {
+      const s = sort++;
+      if (have.has(x.name.toLowerCase())) continue;
+      const [economy, premium, business, first] = x.fares;
+      await execute(
+        `INSERT INTO catalog_items (kind, name, description, category, to_place, price, active, sort, subtitle, fares)
+         VALUES ('flight', ?, NULL, NULL, ?, ?, 1, ?, ?, ?)`,
+        [x.name, x.code, economy, s, x.subtitle, JSON.stringify({ premium, business, first })]
+      );
+      added++;
+    }
+  }
+  const total = kind === 'esim' ? ESIM_SAMPLES.length : FLIGHT_SAMPLES.length;
+  return added
+    ? `Added ${added} sample ${kind === 'esim' ? 'eSIM product' : 'destination'}${added === 1 ? '' : 's'}. Edit the prices to match yours.`
+    : `All ${total} sample ${kind === 'esim' ? 'products' : 'destinations'} are already in your list.`;
+}

@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { requireAuth, successResponse, errorResponse } from '@/lib/session';
-import { asKind, adminList, adminSaveItem, adminDeleteItem, adminUpdateOrder, adminApproveOrder, CatalogError } from '@/lib/giftsFlights';
+import { asKind, adminList, adminSaveItem, adminDeleteItem, adminUpdateOrder, adminApproveOrder, adminAddSamples, CatalogError } from '@/lib/giftsFlights';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -43,6 +43,8 @@ export async function POST(req: NextRequest) {
         return successResponse({}, 'Removed.');
       case 'order':
         return successResponse({}, await adminUpdateOrder(kind, Number(body.id) || 0, body));
+      case 'samples':
+        return successResponse({}, await adminAddSamples(kind));
       case 'approve':
         return successResponse({}, await adminApproveOrder(kind, Number(body.id) || 0, body));
       default:
