@@ -2,15 +2,17 @@ import { listOrders as listFsOrders } from '@/lib/fivesim';
 import { listMyOrders as listCatalogOrders } from '@/lib/giftsFlights';
 import { listVerifications } from '@/lib/verification';
 import { listVoiceNotes } from '@/lib/voiceNotes';
+import { listMyStoreOrders } from '@/lib/storeAccounts';
 
 /* ------------------------------------------------------------------ */
 /* Orders from every other service, in the same shape as shop orders,  */
 /* so My Orders can list everything together:                          */
-/*   fsnum (5sim numbers) · esim · flight · gift · verify · voice      */
+/*   fsnum (5sim numbers) · esim · flight · gift · verify · voice ·    */
+/*   store (accounts the admin stocks)                                 */
 /* ------------------------------------------------------------------ */
 
-export type ExtraProduct = 'fsnum' | 'esim' | 'flight' | 'gift' | 'verify' | 'voice';
-export const EXTRA_PRODUCTS: ExtraProduct[] = ['fsnum', 'esim', 'flight', 'gift', 'verify', 'voice'];
+export type ExtraProduct = 'fsnum' | 'esim' | 'flight' | 'gift' | 'verify' | 'voice' | 'store';
+export const EXTRA_PRODUCTS: ExtraProduct[] = ['fsnum', 'esim', 'flight', 'gift', 'verify', 'voice', 'store'];
 
 type Row = { label: string; value: string };
 
@@ -139,6 +141,26 @@ async function voice(username: string) {
   }));
 }
 
+async function store(username: string) {
+  return (await listMyStoreOrders(username, 100)).map((o) => ({
+    ...base({
+      id: o.id,
+      ref: o.ref,
+      product: 'store',
+      title: o.productName,
+      amount: o.charge,
+      refundAmount: o.refundAmount,
+      refunded: o.status === 'refunded',
+      status: o.status,
+      createdAt: o.createdAt,
+    }),
+    service: o.platform,
+    quantity: o.quantity,
+    credentials: o.credentials,
+    note: o.note,
+  }));
+}
+
 /** One service's orders, or all of them (a service that was never set up just returns nothing) */
 export async function listExtraOrders(username: string, product?: string) {
   const want = (p: ExtraProduct) => !product || product === p;
@@ -149,6 +171,7 @@ export async function listExtraOrders(username: string, product?: string) {
   if (want('gift')) jobs.push(catalog(username, 'gift'));
   if (want('verify')) jobs.push(verify(username));
   if (want('voice')) jobs.push(voice(username));
+  if (want('store')) jobs.push(store(username));
   const lists = await Promise.all(jobs.map((j) => j.catch((e) => (console.warn('[My orders] a service list failed', e?.message), []))));
   return lists.flat();
 }
